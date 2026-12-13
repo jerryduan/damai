@@ -1,10 +1,10 @@
-"""REDMI K80 一键预检（只读，不点击、不修改手机设置）。
+"""模式 0 一键预检（只读，不点击、不修改手机设置）。
 
 用法（项目根目录）：
     .\\.venv-phone\\Scripts\\python.exe tools\\precheck_K80.py
     .\\.venv-phone\\Scripts\\python.exe tools\\precheck_K80.py --skip-time
 
-设备常量直接从 scripts/damai_mode0_K80.py 用 AST 读取，保证与抢票脚本一致。
+设备序列号和 App 包名从运行脚本读取，分辨率和坐标使用同一份校准配置。
 退出码：0 = 无 FAIL；1 = 存在 FAIL（不要启动抢票脚本）。
 """
 from __future__ import annotations
@@ -24,9 +24,12 @@ import urllib.request
 from xml.etree import ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+from damai_screen import resolve_main_action_point  # noqa: E402
+
 TARGET_SCRIPT = ROOT / "scripts" / "damai_mode0_K80.py"
 DEFAULT_ADB = ROOT / "platform-tools" / "adb.exe"
-EXPECTED_MODEL = "24117RK2CC"
+SUPPORTED_MODELS = {"24117RK2CC": "REDMI K80", "BRA-AL00": "华为 BRA-AL00"}
 TAOBAO_TIME_URL = "https://api.m.taobao.com/rest/api3.do?api=mtop.common.getTimestamp"
 NTP_SERVER = "ntp.aliyun.com"
 NTP_EPOCH_DELTA = 2208988800  # 1900-01-01 -> 1970-01-01
@@ -44,8 +47,6 @@ def load_constants() -> dict[str, object]:
     """Read literal constants from the K80 script without importing it."""
     wanted = {
         "DEVICE_SERIAL",
-        "EXPECTED_SCREEN_SIZE",
-        "MAIN_ACTION_POINT",
         "RETRY_DIALOG_POINT",
         "DAMAI_PACKAGE",
         "ALIPAY_PACKAGE",
@@ -156,14 +157,14 @@ def check_device(adb: Adb) -> bool:
         report("WARN", "多设备", f"同时连接了 {len(lines)} 台设备，脚本只会操作 {adb.serial}")
     model = adb.shell("getprop ro.product.model")
     name = adb.shell("getprop ro.product.marketname")
-    if model == EXPECTED_MODEL:
-        report("OK", "机型", f"{name} ({model})")
+    if model in SUPPORTED_MODELS:
+        report("OK", "机型", f"{name or SUPPORTED_MODELS[model]} ({model})")
     else:
-        report("WARN", "机型", f"{name} ({model})，不是 K80（{EXPECTED_MODEL}），坐标可能不适用")
+        report("WARN", "机型", f"{name} ({model})，请确认主操作点命中当前机型的按钮")
     return True
 
 
-def check_resolution(adb: Adb, expected: tuple[int, int]) -> None:
+def check_resolution(adb: Adb) -> None:
     text = adb.shell("wm size")
     physical = parse_size(text, "Physical")
     override = parse_size(text, "Override")
@@ -171,16 +172,12 @@ def check_resolution(adb: Adb, expected: tuple[int, int]) -> None:
     if effective is None:
         report("FAIL", "分辨率", f"无法解析 wm size 输出：{text!r}")
         return
-    if effective == tuple(expected):
-        report("OK", "分辨率", f"{effective[0]}x{effective[1]}（与脚本校准一致）")
+    try:
+        px, py = resolve_main_action_point(effective)
+    except RuntimeError as exc:
+        report("FAIL", "分辨率", str(exc))
     else:
-        report(
-            "FAIL",
-            "分辨率",
-            f"当前生效 {effective[0]}x{effective[1]}（物理 {physical[0]}x{physical[1]}），"
-            f"脚本需要 {expected[0]}x{expected[1]}。请在手机：设置 → 显示与亮度 → "
-            "屏幕分辨率 → 选「WQHD+」，然后重新预检",
-        )
+        report("OK", "分辨率", f"当前生效 {effective[0]}x{effective[1]}，主操作点 ({px},{py})")
     report("INFO", "DPI", adb.shell("wm density").replace("\n", "; "))
 
 
@@ -311,14 +308,12 @@ def bounds_of(node: ET.Element) -> tuple[int, int, int, int] | None:
     return x1, y1, x2, y2
 
 
-def check_uiautomator(
-    adb: Adb, expected: tuple[int, int], point: tuple[int, int], damai: str
-) -> None:
+def check_uiautomator(adb: Adb, damai: str) -> None:
     """用抢票脚本同一口径（u2 window_size）复核，并只读检查主操作点命中的控件。"""
     try:
         import uiautomator2 as u2
     except ImportError:
-        report("WARN", "uiautomator2", "未安装，请用 .venv-phone\\Scripts\\python.exe 运行本脚本")
+        report("WARN", "uiautomator2", "未安装，请用项目 .venv-phone 中的 Python 运行本脚本")
         return
     try:
         device = u2.connect(adb.serial)
@@ -326,20 +321,18 @@ def check_uiautomator(
     except Exception as exc:
         report("FAIL", "uiautomator2", f"连接失败：{type(exc).__name__}: {exc}")
         return
-    if size == tuple(expected):
-        report("OK", "u2 window_size", f"{size[0]}x{size[1]}（与抢票脚本预检口径一致）")
-    else:
-        report("FAIL", "u2 window_size", f"{size} != {tuple(expected)}，抢票脚本会直接报错退出")
+    try:
+        px, py = resolve_main_action_point(size)
+    except RuntimeError as exc:
+        report("FAIL", "u2 window_size", str(exc))
+        return
+    report("OK", "u2 window_size", f"{size[0]}x{size[1]}（与抢票脚本预检口径一致）")
 
     # 注意：不要用 device.app_current()。K80/HyperOS 上它会误报最后一个任务为前台，
     # 这里与抢票脚本保持一致，用 `dumpsys window` 的 mCurrentFocus 判断。
     if foreground_package(adb) != damai:
         report("INFO", "坐标命中", "大麦不在前台，跳过")
         return
-    # 分辨率不一致时，按比例换算出主操作点在当前屏幕上的等价位置，仅用于诊断。
-    px = round(point[0] * size[0] / expected[0])
-    py = round(point[1] * size[1] / expected[1])
-    note = "" if size == tuple(expected) else f"（换算自 {point[0]},{point[1]}）"
     try:
         root = ET.fromstring(device.dump_hierarchy())
     except Exception as exc:
@@ -348,14 +341,17 @@ def check_uiautomator(
     hits = []
     for node in root.iter("node"):
         box = bounds_of(node)
-        if box and node.get("clickable") == "true" and box[0] <= px <= box[2] and box[1] <= py <= box[3]:
+        if (
+            box and node.get("package") == damai and node.get("clickable") == "true"
+            and box[0] <= px < box[2] and box[1] <= py < box[3]
+        ):
             hits.append(((box[2] - box[0]) * (box[3] - box[1]), node, box))
     if not hits:
         report(
             "WARN",
             "坐标命中",
-            f"主操作点 ({px},{py}){note} 在当前页面未落在可点击控件上。"
-            "请在详情页、票档面板分别再跑一次预检确认",
+            f"界面层级未报告主操作点 ({px},{py}) 处的大麦可点击控件。"
+            "请结合详情页和票档面板的实际按钮位置核对",
         )
         return
     _, node, box = min(hits, key=lambda item: item[0])
@@ -364,7 +360,7 @@ def check_uiautomator(
     report(
         "INFO",
         "坐标命中",
-        f"主操作点 ({px},{py}){note} -> {rid}「{text}」 bounds={list(box)}。"
+        f"主操作点 ({px},{py}) -> {rid}「{text}」 bounds={list(box)}。"
         "在详情页应命中购票按钮、在票档面板应命中「确认」，否则说明坐标不对",
     )
 
@@ -372,30 +368,29 @@ def check_uiautomator(
 def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(description="REDMI K80 抢票前一键预检（只读）")
+    parser = argparse.ArgumentParser(description="模式 0 抢票前一键预检（只读）")
     parser.add_argument("--adb", type=Path, default=DEFAULT_ADB, help="adb.exe 路径")
     parser.add_argument("--skip-time", action="store_true", help="跳过联网校时检查")
     args = parser.parse_args()
 
     consts = load_constants()
     serial = resolve_serial(args.adb, str(consts["DEVICE_SERIAL"]))
-    expected = tuple(consts["EXPECTED_SCREEN_SIZE"])
     damai = str(consts["DAMAI_PACKAGE"])
-    print(f"== REDMI K80 预检 {datetime.now():%Y-%m-%d %H:%M:%S} ==")
+    print(f"== 模式 0 预检 {datetime.now():%Y-%m-%d %H:%M:%S} ==")
     print(f"目标脚本：{TARGET_SCRIPT}")
-    print(f"序列号：{serial}  校准分辨率：{expected[0]}x{expected[1]}\n")
+    print(f"序列号：{serial}\n")
 
     adb = Adb(args.adb, serial)
     try:
         if check_adb(adb) and check_device(adb):
-            check_resolution(adb, expected)
+            check_resolution(adb)
             check_packages(adb, damai, str(consts["ALIPAY_PACKAGE"]))
             check_foreground(adb, damai)
             check_screen(adb)
             check_battery(adb)
             if not args.skip_time:
                 check_clock(adb)
-            check_uiautomator(adb, expected, tuple(consts["MAIN_ACTION_POINT"]), damai)
+            check_uiautomator(adb, damai)
     except subprocess.TimeoutExpired as exc:
         report("FAIL", "ADB", f"命令超时：{exc.cmd}")
     except RuntimeError as exc:
@@ -405,10 +400,13 @@ def main() -> int:
     warns = sum(1 for level, _, _ in results if level == "WARN")
     print(f"\n== 结果：{fails} 项 FAIL，{warns} 项 WARN ==")
     if fails:
-        print("存在 FAIL，请先修复再运行 scripts\\damai_mode0_K80.py")
+        print("存在 FAIL，请先修复再运行 scripts/damai_mode0_K80.py")
     else:
         print("预检通过。开抢前把手机停在目标演唱会详情页，然后运行：")
-        print('  .\\.venv-phone\\Scripts\\python.exe scripts\\damai_mode0_K80.py "YYYY-MM-DD HH:MM:SS"')
+        if sys.platform == "win32":
+            print('  .\\.venv-phone\\Scripts\\python.exe scripts\\damai_mode0_K80.py "YYYY-MM-DD HH:MM:SS"')
+        else:
+            print('  .venv-phone/bin/python scripts/damai_mode0_K80.py "YYYY-MM-DD HH:MM:SS"')
     return 1 if fails else 0
 
 

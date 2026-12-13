@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+from itertools import chain, repeat
 import json
 import sys
 import tempfile
@@ -14,10 +15,89 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import damai_mode0_K80 as k80  # noqa: E402
 from damai_android_tail import run_tail_probe_loop  # noqa: E402
+import precheck_K80 as precheck  # noqa: E402
+
+
+class ScreenPreflightTests(unittest.TestCase):
+    def test_runtime_resolves_screen_and_main_action_point(self) -> None:
+        for size, point in [((1440, 3200), (1119, 3088)), ((1216, 2688), (946, 2460))]:
+            with self.subTest(size=size), patch.object(
+                k80, "query_foreground_once", return_value=k80.DAMAI_PACKAGE
+            ):
+                device = SimpleNamespace(window_size=lambda: size)
+                self.assertEqual(k80.validate_preflight(device, Path("adb")), (size, point))
+
+    def test_runtime_rejects_unsupported_resolution_before_checking_foreground(self) -> None:
+        device = SimpleNamespace(window_size=lambda: (1080, 2400))
+        with patch.object(k80, "query_foreground_once") as foreground:
+            with self.assertRaisesRegex(RuntimeError, "1080×2400"):
+                k80.validate_preflight(device, Path("adb"))
+        foreground.assert_not_called()
+
+    def test_adb_precheck_uses_effective_resolution(self) -> None:
+        def shell(command: str) -> str:
+            if command == "wm size":
+                return "Physical size: 1440x3200\nOverride size: 1216x2688"
+            return "Physical density: 520"
+
+        with patch.object(precheck, "report") as report:
+            precheck.check_resolution(SimpleNamespace(shell=shell))
+        level, item, detail = report.call_args_list[0].args
+        self.assertEqual((level, item), ("OK", "分辨率"))
+        self.assertIn("1216x2688", detail)
+
+    def test_uiautomator_precheck_reports_huawei_button_at_calibrated_point(self) -> None:
+        device = SimpleNamespace(
+            window_size=lambda: (1216, 2688),
+            dump_hierarchy=lambda: (
+                '<hierarchy>'
+                '<node package="cn.damai" text="确认" resource-id="cn.damai:id/btn_buy_view" '
+                'clickable="true" bounds="[744,2389][1148,2532]"/>'
+                '<node package="com.android.systemui" text="最近运行的应用" '
+                'clickable="true" bounds="[763,2558][958,2688]"/>'
+                '</hierarchy>'
+            ),
+        )
+        with (
+            patch.object(k80.u2, "connect", return_value=device),
+            patch.object(precheck, "foreground_package", return_value=k80.DAMAI_PACKAGE),
+            patch.object(precheck, "report") as report,
+        ):
+            precheck.check_uiautomator(SimpleNamespace(serial="test"), k80.DAMAI_PACKAGE)
+        level, item, detail = report.call_args_list[-1].args
+        self.assertEqual((level, item), ("INFO", "坐标命中"))
+        self.assertIn("(946,2460)", detail)
+        self.assertIn("cn.damai:id/btn_buy_view", detail)
+
+    def test_tap_worker_uses_configured_point_for_main_and_submit(self) -> None:
+        for requested_action in (None, "submit"):
+            with self.subTest(requested_action=requested_action):
+                stop = threading.Event()
+                requests = k80.TapRequestQueue()
+                if requested_action:
+                    requests.request(requested_action)
+                taps = []
+
+                def tap(point: tuple[int, int]) -> None:
+                    taps.append(point)
+                    stop.set()
+
+                schedule = SimpleNamespace(
+                    click_start_monotonic=0.0,
+                    deadline_monotonic=k80.time.perf_counter() + 1,
+                )
+                k80.tap_loop(
+                    schedule, k80.RuntimeState(), stop, threading.Event(), requests,
+                    SimpleNamespace(tap=tap),
+                    SimpleNamespace(query_package=lambda: k80.DAMAI_PACKAGE),
+                    main_action_point=(946, 2460),
+                )
+                self.assertEqual(taps, [(946, 2460)])
 
 
 class FakeClock:
@@ -156,11 +236,11 @@ class TailLoopIntegrationTest(unittest.TestCase):
     def test_loop_requests_repeated_retry(self) -> None:
         requested: list[str] = []
         stop = threading.Event()
-        pages = [k80.PAGE_ORDER_PAGE] + [k80.PAGE_RETRY_DIALOG] * 100_000
+        pages = chain([k80.PAGE_ORDER_PAGE], repeat(k80.PAGE_RETRY_DIALOG))
 
         class Probe:
             def read(self, phase: str) -> str:
-                return pages.pop(0)
+                return next(pages)
 
         class Requests:
             def request(self, action: str) -> None:

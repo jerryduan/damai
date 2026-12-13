@@ -17,6 +17,7 @@ from xml.etree import ElementTree as ET
 import uiautomator2 as u2
 
 from damai_android_tail import run_tail_probe_loop
+from damai_screen import EXPECTED_SCREEN_SIZE, MAIN_ACTION_POINT, resolve_main_action_point
 
 
 # Device and safety configuration.
@@ -27,17 +28,12 @@ from damai_android_tail import run_tail_probe_loop
 # 设备序列号：留空 = 自动选择唯一一台已授权的 adb 设备；
 # 也可以用环境变量 DAMAI_DEVICE_SERIAL 指定（多台设备同时连接时必须指定）。
 DEVICE_SERIAL = ""
-EXPECTED_SCREEN_SIZE = (1440, 3200)
 # 使用项目目录内的官方 platform-tools（damai-main\platform-tools\adb.exe）。
 # 如果改成 None，脚本会回退为系统 PATH 里的 adb。
 ADB_PATH = Path(__file__).resolve().parent.parent / "platform-tools" / "adb.exe"
 DAMAI_PACKAGE = "cn.damai"
 ALIPAY_PACKAGE = "com.eg.android.AlipayGphone"
 
-# Calibrated/inferred tap points for 1440 x 3200 only.
-# MAIN_ACTION_POINT is inside all three proven bottom-right actions:
-# detail purchase entry, ticket-panel Confirm, and order-page Immediate Submit.
-MAIN_ACTION_POINT = (1119, 3088)
 # Inferred from the supplied photographed dialog. The primary retry button is
 # [244,1891][1195,2041] in every Android retry-dialog capture under
 # artifacts/8_14. Use the measured center, not the old photographed estimate.
@@ -860,10 +856,14 @@ class DiagnosticProbe:
     快照在后台线程里做，不阻塞探测/重试闭环。
     """
 
-    def __init__(self, inner: FastPageProbe, device: object, sale_monotonic: float) -> None:
+    def __init__(
+        self, inner: FastPageProbe, device: object, sale_monotonic: float,
+        *, screen_height: int = EXPECTED_SCREEN_SIZE[1],
+    ) -> None:
         self.inner = inner
         self.device = device
         self.sale_monotonic = sale_monotonic
+        self.screen_height = screen_height
         self.last_page: str | None = None
         self.page_since = 0.0
         self.last_heartbeat = 0.0
@@ -966,7 +966,7 @@ class DiagnosticProbe:
             xml_path = base.with_suffix(".xml")
             xml_path.write_text(xml_text, encoding="utf-8")
             saved.append(xml_path.name)
-            bottom = summarize_bottom_controls(xml_text)
+            bottom = summarize_bottom_controls(xml_text, screen_height=self.screen_height)
             png_path = base.with_suffix(".png")
             self.device.screenshot(str(png_path))
             saved.append(png_path.name)
@@ -1008,6 +1008,8 @@ def tap_loop(
     query_shell: PersistentQueryShell,
     retry_points: RetryPointHolder | None = None,
     seat_points: RetryPointHolder | None = None,
+    *,
+    main_action_point: tuple[int, int] = MAIN_ACTION_POINT,
 ) -> None:
     try:
         if not wait_until(schedule.click_start_monotonic, stop_event):
@@ -1075,7 +1077,7 @@ def tap_loop(
                         state.record_skipped_retry()
                         continue
                 else:
-                    point = MAIN_ACTION_POINT
+                    point = main_action_point
                 tap_shell.tap(point)
                 state.record_tap(retry=retry)
                 continue
@@ -1119,19 +1121,15 @@ def query_foreground_once(adb_path: Path) -> str | None:
     return None
 
 
-def validate_preflight(device: object, adb_path: Path) -> None:
-    actual_size = tuple(device.window_size())
-    if actual_size != EXPECTED_SCREEN_SIZE:
-        raise RuntimeError(
-            f"手机分辨率为 {actual_size[0]}×{actual_size[1]}，"
-            f"但模式 0 坐标按 {EXPECTED_SCREEN_SIZE[0]}×{EXPECTED_SCREEN_SIZE[1]} 校准。"
-            "K80 请在 设置 → 显示与亮度 → 屏幕分辨率 中选择 WQHD+"
-        )
+def validate_preflight(device: object, adb_path: Path) -> tuple[tuple[int, int], tuple[int, int]]:
+    screen_size = tuple(device.window_size())
+    main_action_point = resolve_main_action_point(screen_size)
     current_package = query_foreground_once(adb_path)
     if current_package != DAMAI_PACKAGE:
         raise RuntimeError(
             f"当前前台为 {current_package or '未知'}，请先将大麦置于前台并停在目标演唱会详情页"
         )
+    return screen_size, main_action_point
 
 
 def resolve_adb() -> Path:
@@ -1183,13 +1181,14 @@ def run(sale_time: datetime) -> dict[str, object]:
     DEVICE_SERIAL = resolve_serial(adb_path)
 
     probe_device = u2.connect(DEVICE_SERIAL)
-    validate_preflight(probe_device, adb_path)
+    screen_size, main_action_point = validate_preflight(probe_device, adb_path)
     schedule = make_schedule(sale_time, datetime.now(), time.perf_counter())
     retry_points = RetryPointHolder()
     page_probe = DiagnosticProbe(
         FastPageProbe(probe_device, retry_points),
         probe_device,
         schedule.sale_monotonic,
+        screen_height=screen_size[1],
     )
     if time.perf_counter() >= schedule.deadline_monotonic:
         return {
@@ -1218,6 +1217,7 @@ def run(sale_time: datetime) -> dict[str, object]:
             retry_points,
             page_probe.inner.seat_points,
         ),
+        kwargs={"main_action_point": main_action_point},
         name="damai-mode0-k80-tap-loop",
         daemon=True,
     )
@@ -1265,7 +1265,7 @@ def run(sale_time: datetime) -> dict[str, object]:
                 time.perf_counter() - schedule.sale_monotonic,
                 3,
             ),
-            "main_action_point": list(MAIN_ACTION_POINT),
+            "main_action_point": list(main_action_point),
             "retry_dialog_point": "measured_from_retry_button_bounds",
             "safety": (
                 "stops_on_alipay_foreground_or_terminal_or_sold_out_dialog; "

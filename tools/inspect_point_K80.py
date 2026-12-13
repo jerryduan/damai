@@ -23,6 +23,7 @@ from precheck_K80 import (  # noqa: E402
     load_constants,
     resolve_serial,
 )
+from damai_screen import EXPECTED_SCREEN_SIZE, resolve_main_action_point  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -60,7 +61,15 @@ def main() -> int:
     print(f"前台：{focus[0] + '/' + focus[1] if focus else '未知'}")
 
     device = u2.connect(adb.serial)
-    print(f"window_size：{device.window_size()}")
+    screen_size = tuple(device.window_size())
+    print(f"window_size：{screen_size}")
+    points: dict[str, tuple[int, int]] = {}
+    try:
+        points["MAIN_ACTION_POINT"] = resolve_main_action_point(screen_size)
+    except RuntimeError as exc:
+        print(exc)
+    if screen_size == EXPECTED_SCREEN_SIZE:
+        points["RETRY_DIALOG_POINT"] = consts["RETRY_DIALOG_POINT"]  # type: ignore[assignment]
     xml = device.dump_hierarchy()
     out_dir = ROOT / "artifacts"
     out_dir.mkdir(exist_ok=True)
@@ -69,14 +78,13 @@ def main() -> int:
     print(f"层级已保存：{out}\n")
     root = ET.fromstring(xml)
 
-    for name in ("MAIN_ACTION_POINT", "RETRY_DIALOG_POINT"):
-        x, y = consts[name]  # type: ignore[misc]
+    for name, (x, y) in points.items():
         print(f"== {name} ({x},{y}) 命中（从小到大）==")
         for _, node, box in hits_at(root, x, y)[:5]:
             print(f"  {list(box)}  {label(node)}")
         print()
 
-    height = device.window_size()[1]
+    height = screen_size[1]
     print("== 屏幕底部 25% 内带文字的控件 ==")
     seen = set()
     for node in root.iter("node"):
